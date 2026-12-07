@@ -81,6 +81,67 @@ async function saveThumbnailBuffer(buffer) {
   }
 }
 
+// So yt-dlp can find Deno/Node for YouTube JS challenges (EJS) when needed
+function ytDlpEnv() {
+  const denoBin = process.env.HOME && path.join(process.env.HOME, '.deno', 'bin');
+  const nodeBin = path.dirname(process.execPath);
+  const extraPath = [denoBin, nodeBin].filter(Boolean).join(path.delimiter);
+  return extraPath
+    ? { ...process.env, PATH: `${extraPath}${path.delimiter}${process.env.PATH || ''}` }
+    : process.env;
+}
+
+let jsChallengeArgs = null;
+/**
+ * yt-dlp only enables Deno by default for solving YouTube's JS challenges. Without a solver,
+ * YouTube returns only storyboard images ("Requested format is not available"). Also enable
+ * this Node binary and allow fetching the EJS solver script if it isn't bundled (pip installs).
+ * Flags are only added when the installed yt-dlp supports them.
+ */
+function getJsChallengeArgs() {
+  if (jsChallengeArgs) return jsChallengeArgs;
+  let help = '';
+  try {
+    help = execSync('yt-dlp --help', { stdio: ['ignore', 'pipe', 'ignore'], env: ytDlpEnv() }).toString();
+  } catch (_) {}
+  const args = [];
+  if (help.includes('--js-runtimes')) args.push('--js-runtimes', `node:${process.execPath}`);
+  if (help.includes('--remote-components')) args.push('--remote-components', 'ejs:github');
+  jsChallengeArgs = args;
+  return args;
+}
+
+function isNoUsableFormatError(stderr) {
+  return /requested format is not available|only images are available|no video formats found/i.test(stderr || '');
+}
+
+/** Remove partial downloads/info from a failed attempt, keeping the cookies file. */
+function clearJobOutputs(jobDir) {
+  for (const f of fs.readdirSync(jobDir)) {
+    if (f === 'cookies.txt') continue;
+    try {
+      fs.rmSync(path.join(jobDir, f), { recursive: true, force: true });
+    } catch (_) {}
+  }
+}
+
+function runYtDlp(args) {
+  return new Promise((resolve) => {
+    let stderr = '';
+    let settled = false;
+    const done = (result) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+    const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'ignore', 'pipe'], env: ytDlpEnv() });
+    proc.stderr?.on('data', (chunk) => { stderr += chunk; });
+    proc.on('error', (err) => done({ code: null, stderr, spawnError: err }));
+    proc.on('close', (code) => done({ code, stderr }));
+  });
+}
+
 export async function addYouTube(userId, url) {
   if (!isValidYouTubeUrl(url)) {
     throw new Error('Invalid YouTube URL. Use a youtube.com or youtu.be link.');
@@ -104,52 +165,42 @@ export async function addYouTube(userId, url) {
   fs.mkdirSync(jobDir, { recursive: true });
   const outTemplate = path.join(jobDir, 'audio.%(ext)s');
 
-  const args = [
+  const baseArgs = [
     '-x',
+    '-f', 'bestaudio/best',
     '--audio-format', 'mp3',
     '--audio-quality', '0',
     '-o', outTemplate,
     '--write-info-json',
     '--no-playlist',
     '--no-warnings',
+    ...getJsChallengeArgs(),
   ];
 
   // YouTube often requires cookies to avoid "Sign in to confirm you're not a bot"
   // Prefer per-user cookies from profile; then env cookies file or browser
-  let cookiesFileToUse = null;
+  let cookieArgs = [];
   const user = await db.get('SELECT youtube_cookies FROM users WHERE id = ?', [userId]);
   const userCookies = user?.youtube_cookies && String(user.youtube_cookies).trim();
   if (userCookies) {
     const userCookiesPath = path.join(jobDir, 'cookies.txt');
     fs.writeFileSync(userCookiesPath, userCookies, 'utf8');
-    cookiesFileToUse = userCookiesPath;
-  }
-  if (!cookiesFileToUse) {
+    cookieArgs = ['--cookies', userCookiesPath];
+  } else {
     const cookiesFromBrowser = process.env.YTDLP_COOKIES_FROM_BROWSER;
     const cookiesFile = process.env.YTDLP_COOKIES_FILE;
     if (cookiesFromBrowser) {
-      args.push('--cookies-from-browser', cookiesFromBrowser);
+      cookieArgs = ['--cookies-from-browser', cookiesFromBrowser];
     } else if (cookiesFile && fs.existsSync(cookiesFile)) {
-      args.push('--cookies', cookiesFile);
+      cookieArgs = ['--cookies', cookiesFile];
     }
-  } else {
-    args.push('--cookies', cookiesFileToUse);
   }
 
-  args.push(normalizedUrl);
-
-  // So yt-dlp can find Deno/Node for YouTube n-signature (EJS) when needed
-  const denoBin = process.env.HOME && path.join(process.env.HOME, '.deno', 'bin');
-  const nodeBin = path.dirname(process.execPath);
-  const extraPath = [denoBin, nodeBin].filter(Boolean).join(path.delimiter);
-  const env = extraPath
-    ? { ...process.env, PATH: `${extraPath}${path.delimiter}${process.env.PATH || ''}` }
-    : process.env;
-
-  const proc = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'], env });
-
-  let stderr = '';
-  proc.stderr?.on('data', (chunk) => { stderr += chunk; });
+  // Signed-in cookies force yt-dlp onto web/TV clients, which can end up with only storyboard
+  // images ("Requested format is not available"). Retry without cookies, which uses clients
+  // (e.g. android_vr) that often still return audio.
+  const attempts = [[...baseArgs, ...cookieArgs, normalizedUrl]];
+  if (cookieArgs.length) attempts.push([...baseArgs, normalizedUrl]);
 
   function friendlyError(msg) {
     if (typeof msg !== 'string' || !msg.trim()) return msg || null;
@@ -168,8 +219,31 @@ export async function addYouTube(userId, url) {
     await db.run('UPDATE youtube_jobs SET status = ?, error_message = ? WHERE id = ?', ['failed', truncated, jobId]);
   }
 
-  proc.on('close', async (code) => {
+  async function download() {
+    let result;
+    for (let i = 0; i < attempts.length; i++) {
+      if (i > 0) clearJobOutputs(jobDir);
+      result = await runYtDlp(attempts[i]);
+      if (result.code === 0 || result.spawnError) break;
+      if (!isNoUsableFormatError(result.stderr)) break;
+    }
+    return result;
+  }
+
+  download().then(async ({ code, stderr, spawnError }) => {
     try {
+      if (spawnError) {
+        if (spawnError.code === 'ENOENT') {
+          await db.run('UPDATE youtube_jobs SET status = ?, error_message = ? WHERE id = ?', [
+            'failed',
+            'yt-dlp not found. Install it (and ffmpeg for MP3): e.g. brew install yt-dlp ffmpeg',
+            jobId,
+          ]);
+        } else {
+          await setFailed(spawnError.message || 'Unknown error');
+        }
+        return;
+      }
       if (code !== 0) {
         await setFailed(stderr.trim() || `yt-dlp exited with code ${code}`);
         return;
@@ -220,22 +294,12 @@ export async function addYouTube(userId, url) {
         [songId, userId, title, artist, destName, durationSeconds, thumbnailUrl, youtubeId, description]
       );
       await db.run('UPDATE youtube_jobs SET status = ?, song_id = ? WHERE id = ?', ['completed', songId, jobId]);
+    } catch (err) {
+      await setFailed(err?.message || 'Unknown error').catch(() => {});
     } finally {
       try {
         fs.rmSync(jobDir, { recursive: true, force: true });
       } catch (_) {}
-    }
-  });
-
-  proc.on('error', async (err) => {
-    if (err?.code === 'ENOENT') {
-      await db.run('UPDATE youtube_jobs SET status = ?, error_message = ? WHERE id = ?', [
-        'failed',
-        'yt-dlp not found. Install it (and ffmpeg for MP3): e.g. brew install yt-dlp ffmpeg',
-        jobId,
-      ]);
-    } else {
-      await setFailed(err?.message || 'Unknown error');
     }
   });
 

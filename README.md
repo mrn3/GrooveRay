@@ -50,6 +50,8 @@ If you see **"Sign in to confirm you're not a bot"** when adding a YouTube link,
 
 Then restart the backend. Note: Google OAuth login (below) does not provide cookies for yt-dlp; these options do.
 
+If you see **"Requested format is not available"** or **"HTTP Error 403: Forbidden"**, yt-dlp is usually out of date for YouTube's latest changes. Update it on the server (`yt-dlp -U`, `pip install -U "yt-dlp[default]"`, or `brew upgrade yt-dlp`, depending on how it was installed). The backend passes `--js-runtimes node` and `--remote-components ejs:github` so YouTube's JS challenges can be solved, and retries without cookies if signed-in cookies only return storyboard images.
+
 ### Frontend
 
 ```bash
